@@ -1,0 +1,187 @@
+#include <stdint.h>
+#include "stm32f446xx.h"
+
+// PINES 
+#define PWM_PIN  8       // PA8
+#define INA_PIN  5       // PB5
+#define INB_PIN  4       // PB4
+
+//  VARIABLES 
+volatile uint32_t msTicks = 0;
+
+// SYSTICK 
+void SysTick_Handler(void)
+{
+    msTicks++;
+}
+
+void Delay_ms(uint32_t ms)
+{
+    uint32_t inicio = msTicks;
+
+    while ((uint32_t)(msTicks - inicio) < ms);
+}
+
+// UART2 
+void UART2_Init(void)
+{
+    // Habilitar relojes GPIOA y USART2
+    RCC->AHB1ENR |= (1U << 0);
+    RCC->APB1ENR |= (1U << 17);
+
+    // PA2 como función alternativa AF7 (USART2_TX)
+    GPIOA->MODER &= ~(3U << 4);
+    GPIOA->MODER |=  (2U << 4);
+
+    GPIOA->AFR[0] &= ~(0xFU << 8);
+    GPIOA->AFR[0] |=  (7U << 8);
+
+    // USART2: 115200 baud, PCLK1 = 16 MHz
+    USART2->CR1 = 0;
+    USART2->BRR = (16000000U + 57600U) / 115200U;
+    USART2->CR1 |= USART_CR1_TE;
+    USART2->CR1 |= USART_CR1_UE;
+}
+
+void UART2_WriteChar(char c)
+{
+    while (!(USART2->SR & USART_SR_TXE));
+
+    USART2->DR = (uint8_t)c;
+}
+
+void UART2_Print(char *texto)
+{
+    while (*texto)
+    {
+        UART2_WriteChar(*texto++);
+    }
+}
+
+//  GPIO 
+void Motor_GPIO_Init(void)
+{
+    // Habilitar relojes GPIOA y GPIOB
+    RCC->AHB1ENR |= (1U << 0);
+    RCC->AHB1ENR |= (1U << 1);
+
+    // PA8 como salida digital
+    GPIOA->MODER &= ~(3U << 16);
+    GPIOA->MODER |=  (1U << 16);
+
+    // PB5 como salida digital
+    GPIOB->MODER &= ~(3U << 10);
+    GPIOB->MODER |=  (1U << 10);
+
+    // PB4 como salida digital
+    GPIOB->MODER &= ~(3U << 8);
+    GPIOB->MODER |=  (1U << 8);
+
+    // Salidas tipo push-pull
+    GPIOA->OTYPER &= ~(1U << PWM_PIN);
+    GPIOB->OTYPER &= ~((1U << INA_PIN) |
+                       (1U << INB_PIN));
+
+    // Sin resistencias pull-up/pull-down
+    GPIOA->PUPDR &= ~(3U << 16);
+    GPIOB->PUPDR &= ~((3U << 10) | (3U << 8));
+
+    // Estado inicial: motor detenido
+    GPIOA->BSRR = (1U << (PWM_PIN + 16));
+    GPIOB->BSRR = (1U << (INA_PIN + 16)) |
+                  (1U << (INB_PIN + 16));
+}
+
+// ================= CONTROL MOTOR =================
+void detenerMotor(void)
+{
+    GPIOA->BSRR = (1U << (PWM_PIN + 16));
+
+    GPIOB->BSRR = (1U << (INA_PIN + 16)) |
+                  (1U << (INB_PIN + 16));
+}
+
+void Motor_Sentido1(void)
+{
+    // PWM = LOW mientras cambia la dirección
+    GPIOA->BSRR = (1U << (PWM_PIN + 16));
+
+    // INA = HIGH, INB = LOW
+    GPIOB->BSRR = (1U << INA_PIN) |
+                  (1U << (INB_PIN + 16));
+
+    // PWM = HIGH
+    GPIOA->BSRR = (1U << PWM_PIN);
+}
+
+void Motor_Sentido2(void)
+{
+    // PWM = LOW mientras cambia la dirección
+    GPIOA->BSRR = (1U << (PWM_PIN + 16));
+
+    // INA = LOW, INB = HIGH
+    GPIOB->BSRR = (1U << (INA_PIN + 16)) |
+                  (1U << INB_PIN);
+
+    // PWM = HIGH
+    GPIOA->BSRR = (1U << PWM_PIN);
+}
+
+// ================= MAIN =================
+int main(void)
+{
+    // Configurar HSI a 16 MHz
+    RCC->CR |= RCC_CR_HSION;
+
+    while (!(RCC->CR & RCC_CR_HSIRDY));
+
+    RCC->CFGR &= ~RCC_CFGR_SW;
+
+    while ((RCC->CFGR & RCC_CFGR_SWS) != 0);
+
+    // Sin divisores AHB/APB
+    RCC->CFGR &= ~(RCC_CFGR_HPRE |
+                   RCC_CFGR_PPRE1 |
+                   RCC_CFGR_PPRE2);
+
+    // SysTick cada 1 ms con reloj HSI de 16 MHz
+    SysTick->LOAD = 16000U - 1U;
+    SysTick->VAL  = 0;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
+                    SysTick_CTRL_TICKINT_Msk |
+                    SysTick_CTRL_ENABLE_Msk;
+
+    Motor_GPIO_Init();
+    UART2_Init();
+
+    detenerMotor();
+
+    UART2_Print("Prueba de direcciones\r\n");
+
+    while (1)
+    {
+        // SENTIDO 1
+        UART2_Print("Sentido 1\r\n");
+        Motor_Sentido1();
+
+        Delay_ms(2000);
+
+        // DETENER
+        detenerMotor();
+        UART2_Print("Motor detenido\r\n");
+
+        Delay_ms(2000);
+
+        // SENTIDO 2
+        UART2_Print("Sentido 2\r\n");
+        Motor_Sentido2();
+
+        Delay_ms(2000);
+
+        // DETENER
+        detenerMotor();
+        UART2_Print("Motor detenido\r\n");
+
+        Delay_ms(2000);
+    }
+}
