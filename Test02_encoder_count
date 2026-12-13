@@ -1,0 +1,271 @@
+#include <stdint.h>
+#include "stm32f446xx.h"
+
+// ================= PINES =================
+#define CHA_PIN  0     // PA0
+#define CHB_PIN  1     // PA1
+
+// ================= VARIABLES =================
+volatile int32_t contador = 0;
+volatile uint8_t estadoAnterior = 0;
+volatile uint32_t msTicks = 0;
+volatile float posicion_grados = 0;
+//IMPORTANTE = VUELTAS POR MOTOR DE 73 000
+
+// ================= SYSTICK =================
+void SysTick_Handler(void)
+{
+    msTicks++;
+}
+
+void Delay_ms(uint32_t ms)
+{
+    uint32_t inicio = msTicks;
+
+    while ((uint32_t)(msTicks - inicio) < ms);
+}
+
+void SysTick_Init(void)
+{
+    // HSI = 16 MHz, interrupcion cada 1 ms
+    SysTick->LOAD = 16000U - 1U;
+    SysTick->VAL = 0;
+
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk |
+                    SysTick_CTRL_TICKINT_Msk |
+                    SysTick_CTRL_ENABLE_Msk;
+}
+
+// ================= UART2 =================
+void UART2_Init(void)
+{
+    // Habilitar GPIOA y USART2
+    RCC->AHB1ENR |= (1U << 0);
+    RCC->APB1ENR |= (1U << 17);
+
+    // PA2 como AF7 USART2_TX
+    GPIOA->MODER &= ~(3U << 4);
+    GPIOA->MODER |=  (2U << 4);
+
+    GPIOA->AFR[0] &= ~(0xFU << 8);
+    GPIOA->AFR[0] |=  (7U << 8);
+
+    // 115200 baud, PCLK1 = 16 MHz
+    USART2->CR1 = 0;
+    USART2->BRR = (16000000U + 57600U) / 115200U;
+
+    USART2->CR1 |= USART_CR1_TE;
+    USART2->CR1 |= USART_CR1_UE;
+}
+
+void UART2_WriteChar(char c)
+{
+    while (!(USART2->SR & USART_SR_TXE));
+
+    USART2->DR = (uint8_t)c;
+}
+
+void UART2_Print(const char *texto)
+{
+    while (*texto)
+    {
+        UART2_WriteChar(*texto++);
+    }
+}
+
+// Imprimir numeros con signo
+void UART2_PrintInt(int32_t numero)
+{
+    char buffer[12];
+    uint8_t i = 0;
+    uint32_t valor;
+
+    if (numero < 0)
+    {
+        UART2_WriteChar('-');
+        valor = (uint32_t)(-(int64_t)numero);
+    }
+    else
+    {
+        valor = (uint32_t)numero;
+    }
+
+    do
+    {
+        buffer[i++] = '0' + (valor % 10U);
+        valor /= 10U;
+
+    } while (valor > 0U);
+
+    while (i > 0)
+    {
+        UART2_WriteChar(buffer[--i]);
+    }
+}
+
+// ================= ENCODER GPIO =================
+void Encoder_GPIO_Init(void)
+{
+    // Habilitar reloj GPIOA
+    RCC->AHB1ENR |= (1U << 0);
+
+    // PA0 y PA1 como entradas
+    GPIOA->MODER &= ~((3U << 0) |
+                      (3U << 2));
+
+    // Pull-up interno en ambos pines
+    GPIOA->PUPDR &= ~((3U << 0) |
+                      (3U << 2));
+
+    GPIOA->PUPDR |= (1U << 0) |
+                    (1U << 2);
+}
+
+// ================= LEER ENCODER =================
+void leerEncoder(void)
+{
+    uint8_t a = (GPIOA->IDR >> CHA_PIN) & 1U;
+    uint8_t b = (GPIOA->IDR >> CHB_PIN) & 1U;
+
+    uint8_t estadoActual = (a << 1) | b;
+
+    uint8_t transicion =
+        (estadoAnterior << 2) | estadoActual;
+
+    switch (transicion)
+    {
+        case 1:
+        case 7:
+        case 14:
+        case 8:
+            contador++;
+            break;
+
+        case 2:
+        case 4:
+        case 11:
+        case 13:
+            contador--;
+            break;
+
+        default:
+            break;
+    }
+
+    estadoAnterior = estadoActual;
+}
+
+// ================= EXTI =================
+void Encoder_EXTI_Init(void)
+{
+    // Habilitar reloj SYSCFG
+    RCC->APB2ENR |= (1U << 14);
+
+    // EXTI0 y EXTI1 asociados al puerto A
+    SYSCFG->EXTICR[0] &= ~((0xFU << 0) |
+                          (0xFU << 4));
+
+    // Deshabilitar temporalmente interrupciones
+    EXTI->IMR &= ~((1U << 0) | (1U << 1));
+
+    // Flanco ascendente
+    EXTI->RTSR |= (1U << 0) | (1U << 1);
+
+    // Flanco descendente
+    EXTI->FTSR |= (1U << 0) | (1U << 1);
+
+    // Leer estado inicial del encoder
+    uint8_t a = (GPIOA->IDR >> CHA_PIN) & 1U;
+    uint8_t b = (GPIOA->IDR >> CHB_PIN) & 1U;
+
+    estadoAnterior = (a << 1) | b;
+
+    // Limpiar flags pendientes
+    EXTI->PR = (1U << 0) | (1U << 1);
+
+    // Configurar misma prioridad
+    NVIC_SetPriority(EXTI0_IRQn, 2);
+    NVIC_SetPriority(EXTI1_IRQn, 2);
+
+    // Habilitar interrupciones en NVIC
+    NVIC_EnableIRQ(EXTI0_IRQn);
+    NVIC_EnableIRQ(EXTI1_IRQn);
+
+    // Habilitar lineas EXTI
+    EXTI->IMR |= (1U << 0) | (1U << 1);
+}
+
+// ================= INTERRUPCIONES =================
+void EXTI0_IRQHandler(void)
+{
+    if (EXTI->PR & (1U << 0))
+    {
+        EXTI->PR = (1U << 0);
+        leerEncoder();
+    }
+}
+
+void EXTI1_IRQHandler(void)
+{
+    if (EXTI->PR & (1U << 1))
+    {
+        EXTI->PR = (1U << 1);
+        leerEncoder();
+    }
+}
+
+void FPU_Init(void)
+{
+    // Habilitar CP10 y CP11 para acceso completo a la FPU
+    SCB->CPACR |= (0xFU << 20);
+
+    __DSB();
+    __ISB();
+}
+// ================= MAIN =================
+int main(void)
+{
+    // Habilitar FPU
+    FPU_Init();
+
+    // Reloj interno HSI = 16 MHz
+    RCC->CR |= RCC_CR_HSION;
+
+    while (!(RCC->CR & RCC_CR_HSIRDY));
+
+    RCC->CFGR &= ~RCC_CFGR_SW;
+
+    while ((RCC->CFGR & RCC_CFGR_SWS) != 0);
+
+    RCC->CFGR &= ~(RCC_CFGR_HPRE |
+                   RCC_CFGR_PPRE1 |
+                   RCC_CFGR_PPRE2);
+
+    // Inicializar perifericos
+    SysTick_Init();
+    UART2_Init();
+    Encoder_GPIO_Init();
+    Encoder_EXTI_Init();
+
+    UART2_Print("Prueba de encoder\r\n");
+
+    while (1)
+    {
+        int32_t posicion;
+
+        __disable_irq();
+        posicion = contador;
+        __enable_irq();
+
+        // Conversion de cuentas a grados
+        posicion_grados =
+            ((float)posicion * 360.0f) / 73000.0f;
+
+        UART2_Print("Cuentas: ");
+        UART2_PrintInt(posicion);
+        UART2_Print("\r\n");
+
+        Delay_ms(250);
+    }
+}
+
