@@ -1,0 +1,161 @@
+
+clear; clc; close all;
+
+%% 1. Import experimental data
+datos = readtable('caracterizacion_motor_segunda_prueba.csv');
+
+t = datos.time_ms / 1000;
+u = double(datos.pwm_ticks);
+
+% Positive velocity in commanded direction
+rpm = -double(datos.rpm_x100) / 100;
+
+Ts = 0.020;
+CPR = 73000;
+
+%% 2. Verify experimental data
+assert(all(abs(diff(t) - Ts) < 1e-9), ...
+    'Invalid sampling interval');
+
+assert(numel(unique(u)) >= 2, ...
+    'PWM step is missing');
+
+rpm_encoder = double(datos.delta_counts) ...
+              * 60 / (CPR * Ts);
+
+fprintf('Maximum RPM calculation error: %.4f RPM\n', ...
+    max(abs(rpm - rpm_encoder)));
+
+%% 3. Plot experimental response
+figure;
+
+yyaxis left
+plot(t, rpm, 'b', 'LineWidth', 1.5);
+ylabel('Angular velocity (RPM)');
+
+yyaxis right
+stairs([0; t], [u; 0], 'r', 'LineWidth', 1.5);
+ylabel('PWM (TIM1 counts)');
+
+xlabel('Time (s)');
+title('DC Motor Characterization: PWM to RPM');
+grid on;
+
+%% 4. Select identification interval
+idx = t >= 0.8 & t <= 4.0;
+
+% Initial steady-state gain estimate
+idx_ss = t >= 2 & t <= 4;
+K0 = mean(rpm(idx_ss)) / 188;
+
+tau0 = 0.03;
+
+%% 5. Estimate first-order model
+% Log parameters ensure positive K and tau
+
+cost = @(p) sum((rpm(idx) - ...
+    selectedResponse(exp(p),u,Ts,idx)).^2);
+
+options = optimset('TolX',1e-10, ...
+                   'TolFun',1e-10);
+
+p_est = fminsearch(cost, ...
+                   log([K0 tau0]), options);
+
+K = exp(p_est(1));
+tau = exp(p_est(2));
+
+%% 6. Obtain transfer function
+G = tf(K,[tau 1]);
+
+disp('Identified transfer function:');
+G
+
+fprintf('DC gain: %.6f RPM/PWM count\n', K);
+fprintf('Time constant: %.6f s\n', tau);
+fprintf('Pole: %.6f\n', -1/tau);
+
+disp('Poles:');
+pole(G)
+
+disp('Stability:');
+isstable(G)
+
+%% 7. Compare model and experiment
+rpm_model = motorResponse([K tau],u,Ts);
+
+figure;
+plot(t,rpm,'b','LineWidth',1.5);
+hold on;
+plot(t,rpm_model,'r--','LineWidth',1.5);
+xlabel('Time (s)');
+ylabel('Angular velocity (RPM)');
+legend('Experimental','Identified model');
+title('Model and Experimental Response');
+grid on;
+
+%% 8. Calculate identification fit
+residual = rpm(idx) - rpm_model(idx);
+
+RMSE = sqrt(mean(residual.^2));
+
+fit = 100 * (1 - norm(residual) / ...
+    norm(rpm(idx) - mean(rpm(idx))));
+
+fprintf('RMSE: %.4f RPM\n',RMSE);
+fprintf('Model fit: %.2f %%\n',fit);
+
+%% 9. Pole-zero diagram
+figure;
+pzmap(G);
+grid on;
+title('Pole-Zero Diagram');
+
+%% Local functions
+
+function out = motorResponse(p,u,Ts)
+
+    K = p(1);
+    tau = p(2);
+
+    a = exp(-Ts/tau);
+    x = 0;
+
+    out = zeros(size(u));
+
+    for k = 1:numel(u)
+
+        xss = K * u(k);
+
+        % Average velocity during sampling interval
+        out(k) = xss + (x-xss) ...
+            * (tau/Ts) * (1-a);
+
+        % Instantaneous velocity at interval end
+        x = xss + (x-xss)*a;
+
+    end
+end
+
+function out = selectedResponse(p,u,Ts,idx)
+
+    response = motorResponse(p,u,Ts);
+    out = response(idx);
+
+end
+
+figure;
+
+stairs([0 1 4 6], [0 188 0 0], ...
+    'LineWidth', 2);
+
+xlabel('Time (s)');
+ylabel('PWM (TIM1 counts)');
+title('PWM Input Signal');
+
+xlim([0 6]);
+ylim([0 210]);
+xticks(0:1:6);
+
+grid on;
+
