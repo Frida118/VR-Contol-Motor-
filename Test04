@@ -1,0 +1,427 @@
+#include <stdint.h>
+#include <stdio.h>
+#include "stm32f446xx.h"
+
+// ==========================================
+// CARACTERIZACION MOTOR DC - PWM -> RPM
+// STM32F446RETx + Pololu MD15B
+// Motor US Digital M001751 - 12 V
+// CMSIS sin HAL
+// ==========================================
+
+// ============ PARAMETROS ==================
+
+// 0 = prueba deshabilitada
+// 1 = ejecutar experimento una vez
+#define ENABLE_TEST 1
+
+// Reloj HSI: 16 MHz
+// TIM1: 20 kHz, 800 cuentas por periodo
+#define PWM_PERIOD 800U
+
+// Comando en cuentas de TIM1, NO escala 255
+#define PWM_TEST  188U
+#define PWM_LIMIT 251U
+
+// Encoder en cuadratura x4
+#define CPR 73000L
+#define ENCODER_SIGN (-1)
+
+// Sentido usado anteriormente
+#define INVERTIR_MOTOR 1
+
+// Muestreo cada 20 ms
+#define TS_MS 20U
+
+// Duraciones de la prueba
+#define T_INICIO_MS  1000U
+#define T_FIN_PWM_MS 4000U
+#define T_FINAL_MS   6000U
+
+// ============== PINES =====================
+
+#define PWM_PIN 8U    // PA8 - TIM1_CH1
+#define INA_PIN 5U    // PB5 - Direccion
+#define INB_PIN 4U    // PB4 - Direccion
+
+// Encoder:
+// PA0 - TIM2_CH1
+// PA1 - TIM2_CH2
+
+// UART:
+// PA2 - USART2_TX
+
+// ========= VARIABLES LIVE EXPRESSIONS =====
+
+volatile uint32_t t_ms = 0;
+volatile uint32_t ticks4ms = 0;
+
+volatile int32_t Np = 0;
+volatile int32_t delta = 0;
+
+volatile float RPM = 0.0f;
+
+volatile uint32_t PWM = 0;
+volatile uint32_t duty_real = 0;
+
+volatile uint8_t pruebaTerminada = 0;
+volatile uint32_t periodosPerdidos = 0;
+
+// ============== RELOJ =====================
+
+void Clock_Init(void)
+{
+    RCC->CR |= RCC_CR_HSION;
+
+    while (!(RCC->CR & RCC_CR_HSIRDY));
+
+    // Seleccionar HSI = 16 MHz
+    RCC->CFGR &= ~RCC_CFGR_SW;
+
+    while ((RCC->CFGR & RCC_CFGR_SWS) != 0U);
+
+    // AHB, APB1 y APB2 sin division
+    RCC->CFGR &= ~(RCC_CFGR_HPRE |
+                   RCC_CFGR_PPRE1 |
+                   RCC_CFGR_PPRE2);
+}
+
+// ============== GPIO MOTOR ================
+
+void Motor_GPIO_Init(void)
+{
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN |
+                    RCC_AHB1ENR_GPIOBEN;
+
+    // PA8 = TIM1_CH1, AF1
+    GPIOA->MODER &= ~(3U << 16);
+    GPIOA->MODER |=  (2U << 16);
+
+    GPIOA->AFR[1] &= ~(15U << 0);
+    GPIOA->AFR[1] |=  (1U << 0);
+
+    GPIOA->OTYPER &= ~(1U << PWM_PIN);
+
+    // PB4 y PB5 como salidas digitales
+    GPIOB->MODER &= ~((3U << 8) |
+                      (3U << 10));
+
+    GPIOB->MODER |= (1U << 8) |
+                    (1U << 10);
+
+    GPIOB->OTYPER &= ~((1U << INA_PIN) |
+                       (1U << INB_PIN));
+
+    // Ambas direcciones inicialmente en LOW
+    GPIOB->BSRR =
+        (1U << (INA_PIN + 16U)) |
+        (1U << (INB_PIN + 16U));
+}
+
+// ============== PWM TIM1 ==================
+// 16 MHz / 800 = 20 kHz
+
+void PWM_Init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_TIM1EN;
+
+    TIM1->CR1 = 0;
+    TIM1->CCER = 0;
+    TIM1->BDTR = 0;
+
+    TIM1->PSC = 0;
+    TIM1->ARR = PWM_PERIOD - 1U;
+    TIM1->CCR1 = 0;
+
+    // PWM Mode 1 + preload
+    TIM1->CCMR1 = (6U << 4) | TIM_CCMR1_OC1PE;
+
+    TIM1->CCER = TIM_CCER_CC1E;
+    TIM1->CR1 = TIM_CR1_ARPE;
+
+    // Cargar registros una sola vez
+    TIM1->EGR = TIM_EGR_UG;
+
+    // Habilitar salida TIM1
+    TIM1->BDTR = TIM_BDTR_MOE;
+
+    // Iniciar contador
+    TIM1->CR1 |= TIM_CR1_CEN;
+}
+
+// ============== CONTROL MOTOR =============
+// PWM directamente en cuentas TIM1
+
+void Motor(uint32_t pwm)
+{
+    // Limite conservador de software
+    if (pwm > PWM_LIMIT)
+        pwm = PWM_LIMIT;
+
+    // Detener motor
+    if (pwm == 0U)
+    {
+        TIM1->CCR1 = 0;
+        GPIOB->BSRR = (1U << (INA_PIN + 16U)) | (1U << (INB_PIN + 16U));
+        PWM = 0;
+        duty_real = 0;
+        return;
+    }
+
+    // Direccion fija para este experimento
+    if (INVERTIR_MOTOR)
+    {
+        GPIOB->BSRR =(1U << (INA_PIN + 16U)) |(1U << INB_PIN);
+    }
+    else
+    {
+        GPIOB->BSRR =(1U << INA_PIN) |(1U << (INB_PIN + 16U));
+    }
+
+    // Escribir directamente las cuentas
+    TIM1->CCR1 = pwm;
+    PWM = pwm;
+    duty_real = pwm;
+}
+
+// ============== ENCODER TIM2 ==============
+
+void Encoder_Init(void)
+{
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+
+    // PA0 y PA1 como AF1
+    GPIOA->MODER &= ~((3U << 0) |(3U << 2));
+    GPIOA->MODER |= (2U << 0) |(2U << 2);
+    GPIOA->AFR[0] &= ~((15U << 0) |(15U << 4));
+    GPIOA->AFR[0] |= (1U << 0) | (1U << 4);
+
+    // Pull-up para el encoder
+    GPIOA->PUPDR &= ~((3U << 0) | (3U << 2));
+    GPIOA->PUPDR |= (1U << 0) |(1U << 2);
+
+    // Configurar TIM2 en encoder mode
+    TIM2->CR1 = 0;
+    TIM2->SMCR = 0;
+
+    // CH1 y CH2 como entradas
+    TIM2->CCMR1 =(1U << 0) | (1U << 8);
+    TIM2->CCER = 0;
+
+    // Encoder mode 3: cuadratura x4
+    TIM2->SMCR = 3U;
+    TIM2->PSC = 0;
+    TIM2->ARR = 0xFFFFFFFFU;
+    TIM2->EGR = TIM_EGR_UG;
+    TIM2->CNT = 0;
+    TIM2->CR1 |= TIM_CR1_CEN;
+}
+
+// ============== UART USART2 ===============
+// PA2 TX, 115200 baud, 8N1
+
+void UART_Init(void)
+{
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+    RCC->APB1ENR |= RCC_APB1ENR_USART2EN;
+
+    // PA2 como AF7 USART2_TX
+    GPIOA->MODER &= ~(3U << 4);
+    GPIOA->MODER |=  (2U << 4);
+
+    GPIOA->AFR[0] &= ~(15U << 8);
+    GPIOA->AFR[0] |=  (7U << 8);
+
+    USART2->CR1 = 0;
+    USART2->CR2 = 0;
+    USART2->CR3 = 0;
+
+    // 16 MHz / 115200
+    USART2->BRR = 139U;
+
+    USART2->CR1 =
+        USART_CR1_TE |
+        USART_CR1_UE;
+}
+
+void UART_SendChar(char c)
+{
+    while (!(USART2->SR & USART_SR_TXE));
+    USART2->DR = (uint8_t)c;
+}
+
+void UART_SendString(const char *texto)
+{
+    while (*texto)
+    {
+        UART_SendChar(*texto++);
+    }
+}
+
+// ============== TIM14 =====================
+// Interrupcion cada 4 ms
+
+void TIM14_Init(void)
+{
+    RCC->APB1ENR |= RCC_APB1ENR_TIM14EN;
+
+    TIM14->CR1 = 0;
+
+    // 16 MHz / 16000 = 1000 Hz
+    TIM14->PSC = 16000U - 1U;
+
+    // Periodo de 4 ms
+    TIM14->ARR = 4U - 1U;
+
+    TIM14->EGR = TIM_EGR_UG;
+    TIM14->SR = 0;
+
+    TIM14->DIER = TIM_DIER_UIE;
+
+    NVIC_SetPriority(TIM8_TRG_COM_TIM14_IRQn, 3);
+    NVIC_EnableIRQ(TIM8_TRG_COM_TIM14_IRQn);
+    TIM14->CR1 |= TIM_CR1_CEN;
+}
+
+void TIM8_TRG_COM_TIM14_IRQHandler(void)
+{
+    if (TIM14->SR & TIM_SR_UIF)
+    {
+        TIM14->SR = 0;
+        ticks4ms++;
+    }
+}
+
+// ============== MAIN ======================
+
+int main(void)
+{
+    // Habilitar FPU
+    SCB->CPACR |= (0xFU << 20);
+    __DSB();
+    __ISB();
+
+    Clock_Init();
+
+    Motor_GPIO_Init();
+    PWM_Init();
+    Encoder_Init();
+    UART_Init();
+
+    Motor(0);
+
+    uint32_t encoder_anterior = TIM2->CNT;
+    uint32_t tick_anterior = 0;
+
+    uint32_t pwm_intervalo = 0;
+
+    char buffer[100];
+
+    UART_SendString(
+        "time_ms,pwm_ticks,delta_counts,rpm_x100\r\n"
+    );
+
+#if ENABLE_TEST
+
+    TIM14_Init();
+
+    while (1)
+    {
+        uint32_t tick_actual = ticks4ms;
+
+        // Ejecutar cada 20 ms
+        if ((uint32_t)(tick_actual - tick_anterior) >= 5U)
+        {
+            // Si perdemos intervalos, terminar
+            // la prueba de manera conservadora
+            if ((uint32_t)(tick_actual - tick_anterior) > 5U)
+            {
+                periodosPerdidos++;
+                Motor(0);
+                UART_SendString("ERROR_TIMING\r\n");
+                break;
+            }
+
+            tick_anterior = tick_actual;
+            t_ms = tick_actual * 4U;
+
+            // 1. Leer encoder
+            uint32_t encoder = TIM2->CNT;
+
+            delta = (int32_t)(
+                encoder - encoder_anterior
+            );
+
+            encoder_anterior = encoder;
+            Np = (int32_t)encoder;
+
+            // 2. Calcular RPM * 100
+            // RPM = delta * 60 / (CPR * 0.020)
+            // rpm_x100 = RPM * 100
+            int64_t numerador =(int64_t)ENCODER_SIGN * (int64_t)delta * 6000000LL;
+            int32_t rpm_x100 =(int32_t)(numerador /((int64_t)CPR * TS_MS));
+            RPM = (float)rpm_x100 / 100.0f;
+
+            // 3. Guardar medicion del intervalo
+            // anterior (entrada y salida alineadas)
+            snprintf(
+                buffer,
+                sizeof(buffer),
+                "%lu,%lu,%ld,%ld\r\n",
+                (unsigned long)t_ms,
+                (unsigned long)pwm_intervalo,
+                (long)delta,
+                (long)rpm_x100
+            );
+
+            UART_SendString(buffer);
+
+            // 4. Aplicar señal del siguiente
+            // intervalo de muestreo
+
+            if (t_ms < T_INICIO_MS)
+            {
+                pwm_intervalo = 0;
+            }
+            else if (t_ms < T_FIN_PWM_MS)
+            {
+                pwm_intervalo = PWM_TEST;
+            }
+            else
+            {
+                pwm_intervalo = 0;
+            }
+
+            Motor(pwm_intervalo);
+
+            // 5. Terminar experimento
+            if (t_ms >= T_FINAL_MS)
+            {
+                Motor(0);
+
+                pruebaTerminada = 1;
+
+                UART_SendString("END\r\n");
+                break;
+            }
+        }
+    }
+
+#else
+
+    Motor(0);
+    pruebaTerminada = 1;
+
+    UART_SendString(
+        "TEST DISABLED - ENABLE_TEST = 0\r\n"
+    );
+
+#endif
+
+    // Permanecer apagado
+    while (1)
+    {
+        Motor(0);
+    }
+}
